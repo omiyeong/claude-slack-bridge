@@ -80,15 +80,15 @@ function Write-Log([string]$Name, [string]$Message) {
 function Read-BridgeEnv {
     $path = Join-Path $script:DataDir '.env'
     if (-not (Test-Path $path)) { throw ".env 不存在：$path" }
-    $cfg = @{ AWAY_AFTER_SECONDS = '300'; INJECT_IDLE_SECONDS = '30' }
+    $cfg = @{ INJECT_IDLE_SECONDS = '30'; CONNECT_IDLE_SECONDS = '3600' }
     foreach ($line in [System.IO.File]::ReadAllLines($path, $script:Utf8)) {
         $t = $line.Trim()
         if ($t -eq '' -or $t.StartsWith('#') -or -not $t.Contains('=')) { continue }
         $i = $t.IndexOf('=')
         $cfg[$t.Substring(0, $i).Trim()] = $t.Substring($i + 1).Trim()
     }
-    # 测试用：环境变量 BRIDGE_AWAY_AFTER_SECONDS 等可临时覆盖 .env 里的阈值
-    foreach ($k in @('AWAY_AFTER_SECONDS', 'INJECT_IDLE_SECONDS')) {
+    # 测试用：环境变量 BRIDGE_CONNECT_IDLE_SECONDS 等可临时覆盖 .env 里的阈值
+    foreach ($k in @('INJECT_IDLE_SECONDS', 'CONNECT_IDLE_SECONDS')) {
         $override = [Environment]::GetEnvironmentVariable("BRIDGE_$k")
         if ($override) { $cfg[$k] = $override }
     }
@@ -117,6 +117,34 @@ public static class BridgeIdle {
 }
 
 function Get-IdleSeconds { return [BridgeIdle]::Seconds() }
+
+function Get-UnixNow { return [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() }
+
+function Get-DesktopSessions {
+    # 桌面应用给每个会话存的元数据：claude-code-sessions\<账号>\<组织>\local_*.json。
+    # 这是未公开的内部格式，读不出或缺字段的文件跳过；返回 @{ host; cli_id; cwd; title; active(毫秒) }
+    $pattern = Join-Path $env:LOCALAPPDATA 'Claude-Data\*\claude-code-sessions\*\*\local_*.json'
+    $list = New-Object 'System.Collections.Generic.List[object]'
+    foreach ($f in @(Get-ChildItem -Path $pattern -File -ErrorAction SilentlyContinue)) {
+        try { $d = ConvertFrom-JsonDict (Read-TextFile $f.FullName) } catch { continue }
+        $id = [string](Get-Dict $d 'sessionId' '')
+        if (-not $id.StartsWith('local_') -or [bool](Get-Dict $d 'isArchived' $false)) { continue }
+        $list.Add(@{
+                host   = $id
+                cli_id = [string](Get-Dict $d 'cliSessionId' '')
+                cwd    = [string](Get-Dict $d 'cwd' '')
+                title  = [string](Get-Dict $d 'title' '')
+                active = [long](Get-Dict $d 'lastActivityAt' 0)
+            })
+    }
+    return $list.ToArray()
+}
+
+function Find-Transcript([string]$CliId) {
+    if (-not $CliId) { return $null }
+    $f = Get-ChildItem -Path (Join-Path $env:USERPROFILE ".claude\projects\*\$CliId.jsonl") -File -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($f) { return $f.FullName } else { return $null }
+}
 
 function Get-TranscriptLines([string]$Path, [int]$TailBytes = 2000000) {
     # 只读文件尾部，长会话的 transcript 可能有几十 MB

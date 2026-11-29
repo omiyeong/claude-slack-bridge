@@ -9,10 +9,15 @@ features:
   bot_user:
     display_name: claude-desk
     always_online: true
+  slash_commands:
+    - command: /claude
+      description: 选一个 Claude 桌面会话接到私信
+      should_escape: false
 oauth_config:
   scopes:
     bot:
       - chat:write
+      - commands
       - im:history
       - im:read
       - im:write

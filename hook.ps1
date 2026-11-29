@@ -2,7 +2,7 @@
 #   stop          Stop hook：一轮结束
 #   permission    PermissionRequest hook：选择题或授权，阻塞等 Slack 里的答案
 #   notification  Notification hook：会话在等输入（兜底）
-#   prompt        UserPromptSubmit hook：拦下 /slack，把会话发到 Slack 并开始跟随
+#   prompt        UserPromptSubmit hook：拦下 /slack，把这个会话连接到 Slack
 param([Parameter(Mandatory)] [ValidateSet('stop', 'permission', 'notification', 'prompt')] [string]$Mode)
 $ErrorActionPreference = 'Stop'
 
@@ -130,10 +130,10 @@ function Invoke-Notification($Hook) {
 function Invoke-Prompt($Hook) {
     if ([string](Get-Dict $Hook 'prompt' '') -notmatch '^\s*/slack\s*$') { return }
     $ev = Get-BaseEvent $Hook
-    $ev.kind = 'follow'
+    $ev.kind = 'connect'
     New-SpoolEvent $ev
     # 拦下这条提示词，不发给模型
-    Write-HookOutput @{ decision = 'block'; reason = '已发到 Slack，之后这个会话停下都会发过去' }
+    Write-HookOutput @{ decision = 'block'; reason = '已接到 Slack，会话静默 1 小时后自动断开' }
 }
 
 try {

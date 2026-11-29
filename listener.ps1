@@ -1,18 +1,19 @@
 ﻿# 常驻监听程序：唯一持有 Slack 连接的进程。
-# 取 spool 里的 hook 事件发到 Slack 私信；收你在 thread 里的回复，打回对应的桌面会话；处理选择题按钮。
+# 你在 Slack 里用 /claude 选一个桌面会话“连接”，之后它的停下、选择题、授权发到私信 thread；
+# 你在 thread 里的回复打回会话。会话跑完后静默超过 CONNECT_IDLE_SECONDS 自动断开。
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'lib\common.ps1')
 . (Join-Path $PSScriptRoot 'lib\slack.ps1')
 
 $script:Cfg = Read-BridgeEnv
 $Owner = $Cfg.OWNER_USER_ID
-$AwayAfter = [int]$Cfg.AWAY_AFTER_SECONDS
 $InjectIdle = [int]$Cfg.INJECT_IDLE_SECONDS
+$ConnectIdle = [int]$Cfg.CONNECT_IDLE_SECONDS
 $VerifySeconds = 15            # 超过它还没看到，多半是会话在跑、消息在桌面应用里排队
 $QueuedGiveUpSeconds = 1800    # 排队的消息要到这一轮结束才写进会话记录
 
-$StatusEmoji = @{ running = 'arrow_forward'; stop = 'large_green_circle'; ask = 'large_blue_circle'; perm = 'large_orange_circle'; notify = 'large_yellow_circle'; handled = 'white_circle'; timeout = 'red_circle' }
-$StatusText = @{ running = '已收到回复，进行中'; stop = '已停下'; ask = '等你选择'; perm = '等你授权'; notify = '等你输入'; handled = '已在电脑上处理'; timeout = '超时，请到电脑上处理' }
+$StatusEmoji = @{ connected = 'link'; running = 'arrow_forward'; stop = 'large_green_circle'; ask = 'large_blue_circle'; perm = 'large_orange_circle'; notify = 'large_yellow_circle'; handled = 'white_circle'; timeout = 'red_circle' }
+$StatusText = @{ connected = '已连接'; running = '已收到回复，进行中'; stop = '已停下'; ask = '等你选择'; perm = '等你授权'; notify = '等你输入'; handled = '已在电脑上处理'; timeout = '超时，请到电脑上处理' }
 
 # ---------- 状态 ----------
 
@@ -30,11 +31,13 @@ $script:InjectQueue = New-Object 'System.Collections.Generic.List[object]'
 $script:InjectJob = $null      # 正在打字的子进程
 $script:Verifying = @()        # 打完字等 transcript 确认的回复
 $script:SeenEvents = New-Object System.Collections.Generic.List[string]
+$script:NextConnectionCheck = Get-Date
 
-function Test-Away { return (Get-IdleSeconds) -ge $AwayAfter }
+# 只有连接着的会话才往 Slack 发
+function Test-Connected($S) { return [bool](Get-Dict $S 'connected' $false) }
 
-# 发过 /slack 的会话一直跟随：人在电脑前也发
-function Test-ShouldPost($S) { return [bool](Get-Dict $S 'follow' $false) -or (Test-Away) }
+# 你在 Slack 里的每次操作都算动静，断开计时从最后一次动静重新算
+function Set-Touched($S) { $S['touched_at'] = Get-UnixNow }
 
 function Get-Project([string]$Cwd) {
     # 没选文件夹的会话在临时工作区里，不算项目；worktree 算它所在的仓库
@@ -136,7 +139,7 @@ function Invoke-SpoolEvents {
             { $_ -in 'stop', 'notify' } {
                 # Notification 只是兜底：已经在等选择/授权，或刚推过“已停下”时不再重复
                 if ($ev.kind -eq 'notify' -and ((Test-OpenQuestion $ev.host_id) -or (Get-Dict $s 'status') -eq 'stop')) { Save-State; break }
-                if (Test-ShouldPost $s) {
+                if (Test-Connected $s) {
                     Confirm-Thread $s
                     $body = Get-Dict $ev 'body' ''
                     if ($ev.kind -eq 'notify' -and -not $body) { $body = '会话在等你输入' }
@@ -146,24 +149,122 @@ function Invoke-SpoolEvents {
                     Set-SessionStatus $s $ev.kind
                 }
             }
-            'follow' { Send-Follow $s }
+            'connect' { Connect-Session $ev.host_id }   # 桌面端输入了 /slack
             # ask / perm 由 Update-Pending 从 pending 目录接手，这里只更新会话信息
         }
     }
 }
 
-function Send-Follow($S) {
-    # /slack：新开 thread，发最近 5 条消息，之后这个会话停下都发
-    $S['follow'] = $true
-    Confirm-Thread $S -New
-    $recent = @(Get-RecentMessages (Get-Dict $S 'transcript' '') 5)
-    if (-not $recent.Count) { Send-Thread $S '（还没有消息）' }
+# ---------- 连接和断开 ----------
+
+function Connect-Session([string]$HostId) {
+    # 新开 thread，发最近 5 条消息；之后这个会话的停下、选择题、授权都发到这里
+    if (-not $script:State.sessions.ContainsKey($HostId)) {
+        $script:State.sessions[$HostId] = New-Object 'System.Collections.Generic.Dictionary[string,object]'
+    }
+    $s = $script:State.sessions[$HostId]
+    # 没触发过 hook 的会话，用桌面应用的元数据补齐
+    $info = $null
+    foreach ($x in @(Get-DesktopSessions)) { if ($x.host -eq $HostId) { $info = $x; break } }
+    if ($info) {
+        if ($info.title) { $s['title'] = $info.title }
+        if (-not (Get-Dict $s 'cwd') -and $info.cwd) { $s['cwd'] = $info.cwd }
+        if (-not (Get-Dict $s 'cli_id') -and $info.cli_id) { $s['cli_id'] = $info.cli_id }
+        $tr = [string](Get-Dict $s 'transcript' '')
+        if ((-not $tr -or -not (Test-Path -LiteralPath $tr)) -and $info.cli_id) { $s['transcript'] = Find-Transcript $info.cli_id }
+    }
+    $s['connected'] = $true
+    Set-Touched $s
+    Confirm-Thread $s -New
+    $recent = @(Get-RecentMessages (Get-Dict $s 'transcript' '') 5)
+    if (-not $recent.Count) { Send-Thread $s '（还没有消息）' }
     foreach ($m in $recent) {
         $who = if ($m.role -eq 'user') { '你' } else { 'Claude' }
-        Send-Thread $S "**$who**`n`n$($m.text)"
+        Send-Thread $s "**$who**`n`n$($m.text)"
     }
-    Set-SessionStatus $S 'stop'
-    Write-Log 'listener' "跟随会话 $(Get-SessionName $S)"
+    Set-SessionStatus $s 'connected'
+    Write-Log 'listener' "连接会话 $(Get-SessionName $s)"
+}
+
+function Test-ReplyInFlight([string]$HostId) {
+    # 分开遍历：空 List 和数组用 + 拼接会报“参数类型不匹配”
+    foreach ($i in $script:InjectQueue) { if ($i.host -eq $HostId) { return $true } }
+    foreach ($i in @($script:Verifying)) { if ($i.host -eq $HostId) { return $true } }
+    return [bool]($script:InjectJob -and $script:InjectJob.item.host -eq $HostId)
+}
+
+function Update-Connections {
+    # 会话跑完、开始静默后才计时：transcript 还在写就说明还在跑
+    if ((Get-Date) -lt $script:NextConnectionCheck) { return }
+    $script:NextConnectionCheck = (Get-Date).AddSeconds(15)
+    $now = Get-UnixNow
+    foreach ($kv in @($script:State.sessions.GetEnumerator())) {
+        $s = $kv.Value
+        if (-not (Test-Connected $s)) { continue }
+        $last = [long](Get-Dict $s 'touched_at' 0)
+        $tr = [string](Get-Dict $s 'transcript' '')
+        if ($tr -and (Test-Path -LiteralPath $tr)) {
+            $last = [Math]::Max($last, ([DateTimeOffset](Get-Item -LiteralPath $tr).LastWriteTimeUtc).ToUnixTimeSeconds())
+        }
+        if ($now - $last -lt $ConnectIdle -or (Test-OpenQuestion $kv.Key) -or (Test-ReplyInFlight $kv.Key)) { continue }
+        $s['connected'] = $false
+        Save-State
+        Write-Log 'listener' "断开会话 $(Get-SessionName $s)"
+        if (Get-Dict $s 'thread_ts') {
+            try { Send-Thread $s "已断开：$([int]($ConnectIdle / 60)) 分钟没有动静。在这里回复会重新连上。" }
+            catch { Write-Log 'listener' "发断开提示失败：$($_.Exception.Message)" }
+        }
+    }
+}
+
+function Format-Ago([long]$Ms) {
+    if ($Ms -le 0) { return '' }
+    $sec = (Get-UnixNow) - [long][Math]::Floor($Ms / 1000)
+    if ($sec -lt 3600) { return "$([Math]::Max(1, [Math]::Floor($sec / 60))) 分钟前" }
+    if ($sec -lt 86400) { return "$([Math]::Floor($sec / 3600)) 小时前" }
+    return "$([Math]::Floor($sec / 86400)) 天前"
+}
+
+function Get-Cut([string]$Text, [int]$Max) {
+    if ($Text.Length -le $Max) { return $Text } else { return $Text.Substring(0, $Max - 1) + '…' }
+}
+
+function Send-SessionPicker {
+    # /claude：按项目分组列出桌面会话，选一个就连接
+    $all = @(Get-DesktopSessions)
+    if (-not $all.Count) {
+        # 读不到桌面应用的元数据（比如应用升级改了格式），退回到 hook 记下的会话
+        $all = @(foreach ($kv in $script:State.sessions.GetEnumerator()) {
+                $tr = [string](Get-Dict $kv.Value 'transcript' '')
+                if (-not $tr -or -not (Test-Path -LiteralPath $tr)) { continue }
+                @{ host = $kv.Key; cwd = [string](Get-Dict $kv.Value 'cwd' ''); title = [string](Get-Dict $kv.Value 'title' '')
+                    active = ([DateTimeOffset](Get-Item -LiteralPath $tr).LastWriteTimeUtc).ToUnixTimeMilliseconds() }
+            })
+    }
+    # Slack 下拉菜单最多 100 项
+    $all = @($all | Sort-Object { $_.active } -Descending | Select-Object -First 100)
+    if (-not $all.Count) {
+        Invoke-SlackApi 'chat.postMessage' @{ channel = $script:State.dm; text = '没有找到桌面会话' } | Out-Null
+        return
+    }
+    # 组按最近活跃的会话排序：插入顺序就是活跃顺序
+    $groups = New-Object System.Collections.Specialized.OrderedDictionary
+    foreach ($x in $all) {
+        $project = Get-Project $x.cwd
+        if (-not $project) { $project = '未选文件夹' }
+        if (-not $groups.Contains($project)) { $groups[$project] = New-Object 'System.Collections.Generic.List[object]' }
+        $title = if ($x.title) { $x.title } else { '未命名会话' }
+        $tail = @(Format-Ago $x.active)
+        if (Test-Connected (Get-Dict $script:State.sessions $x.host)) { $tail += '已连接' }
+        $tail = @($tail | Where-Object { $_ })
+        $suffix = if ($tail.Count) { ' · ' + ($tail -join ' · ') } else { '' }
+        # 选项文字上限 75 字符，截标题，保留后缀
+        $label = (Get-Cut $title ([Math]::Max(10, 75 - $suffix.Length))) + $suffix
+        $groups[$project].Add(@{ text = @{ type = 'plain_text'; text = $label }; value = $x.host })
+    }
+    $optionGroups = @(foreach ($k in $groups.Keys) { @{ label = @{ type = 'plain_text'; text = (Get-Cut $k 75) }; options = $groups[$k].ToArray() } })
+    $select = @{ type = 'static_select'; action_id = 'pick'; placeholder = @{ type = 'plain_text'; text = '选择会话' }; option_groups = $optionGroups }
+    Invoke-SlackApi 'chat.postMessage' @{ channel = $script:State.dm; text = '选择会话'; blocks = @(@{ type = 'actions'; elements = @($select) }) } | Out-Null
 }
 
 # ---------- 选择题和授权 ----------
@@ -286,8 +387,8 @@ function Update-Pending {
             $script:Pending.Remove($id)
             continue
         }
-        if (-not $p.ts -and (Test-ShouldPost $s)) {
-            # 人不在电脑前或会话在跟随才发到 Slack；否则就在电脑上答
+        if (-not $p.ts -and (Test-Connected $s)) {
+            # 连接着的会话才发到 Slack；没连接的就在电脑上答
             Confirm-Thread $s
             $blocks = if ($p.req.kind -eq 'ask') { Get-AskBlocks $p } else { Get-PermBlocks $p }
             $r = Invoke-SlackApi 'chat.postMessage' @{ channel = $script:State.dm; thread_ts = $s.thread_ts; text = $StatusText[$p.req.kind]; blocks = $blocks }
@@ -306,6 +407,11 @@ function Write-Answer([string]$Id, $Answer) {
 function Invoke-BlockAction($Payload) {
     if ((Get-Dict (Get-Dict $Payload 'user') 'id') -ne $Owner) { return }
     $action = @(Get-Dict $Payload 'actions' @())[0]
+    if ((Get-Dict $action 'action_id') -eq 'pick') {
+        $picked = [string](Get-Dict (Get-Dict $action 'selected_option') 'value' '')
+        if ($picked) { Connect-Session $picked }
+        return
+    }
     $parts = ([string](Get-Dict $action 'action_id' '')).Split('|')
     $id = $parts[1]
     if (-not $script:Pending.ContainsKey($id)) {
@@ -315,6 +421,7 @@ function Invoke-BlockAction($Payload) {
     }
     $p = $script:Pending[$id]
     $s = $script:State.sessions[$p.host]
+    if ($s) { Set-Touched $s }
     Save-FormState $p $Payload
     switch ($parts[0]) {
         'perm' {
@@ -408,8 +515,8 @@ function Invoke-MessageEvent($Ev) {
     $text = ConvertFrom-SlackText ([string](Get-Dict $Ev 'text' '')).Trim()
     $threadTs = Get-Dict $Ev 'thread_ts'
     if (-not $threadTs) {
-        if ($text -eq '列表') { Send-SessionList } else {
-            Invoke-SlackApi 'chat.postMessage' @{ channel = $script:State.dm; text = '回复请发在对应会话的 thread 里。在外面开新会话请去项目频道。发「列表」可以看所有在等你的会话。' } | Out-Null
+        if ($text -eq '列表') { Send-SessionPicker } else {
+            Invoke-SlackApi 'chat.postMessage' @{ channel = $script:State.dm; text = '发 /claude 选一个会话接过来；回复请发在会话的 thread 里。' } | Out-Null
         }
         return
     }
@@ -420,24 +527,12 @@ function Invoke-MessageEvent($Ev) {
         Invoke-SlackApi 'chat.postMessage' @{ channel = $script:State.dm; thread_ts = $threadTs; text = "没发送：这个会话有没处理的弹窗，现在打字会打进弹窗。$hint" } | Out-Null
         return
     }
+    # 在 thread 里回复就是连接着的：断开过的也重新连上
+    $found.s['connected'] = $true
+    Set-Touched $found.s
+    Save-State
     Set-SlackReaction $script:State.dm $Ev.ts 'eyes'
     $script:InjectQueue.Add(@{ host = $found.host; text = $text; ts = $Ev.ts; thread = $threadTs })
-}
-
-function Send-SessionList {
-    $lines = @()
-    foreach ($kv in $script:State.sessions.GetEnumerator()) {
-        $s = $kv.Value
-        $st = Get-Dict $s 'status'
-        if ($st -notin 'stop', 'ask', 'perm', 'notify', 'timeout' -or -not (Get-Dict $s 'thread_ts')) { continue }
-        # 会话删掉后 transcript 也会删掉，不再列出
-        $transcript = [string](Get-Dict $s 'transcript' '')
-        if (-not $transcript -or -not (Test-Path -LiteralPath $transcript)) { continue }
-        $link = Get-Dict (Invoke-SlackApi 'chat.getPermalink' @{ channel = $script:State.dm; message_ts = $s.thread_ts }) 'permalink'
-        $lines += "• <$link|$(Get-SessionName $s)>  $($StatusText[$st])"
-    }
-    $text = if ($lines.Count) { $lines -join "`n" } else { '没有在等你的会话' }
-    Invoke-SlackApi 'chat.postMessage' @{ channel = $script:State.dm; text = $text; unfurl_links = $false; unfurl_media = $false } | Out-Null
 }
 
 function Complete-Reply($Item, [bool]$Ok, [string]$Reason) {
@@ -528,6 +623,10 @@ function Invoke-SocketMessage([string]$Raw) {
             $payload = Get-Dict $m 'payload'
             if ((Get-Dict $payload 'type') -eq 'block_actions') { Invoke-BlockAction $payload }
         }
+        'slash_commands' {
+            # /claude：不管在哪里输入，选择器都发到私信
+            if ((Get-Dict (Get-Dict $m 'payload') 'user_id') -eq $Owner) { Send-SessionPicker }
+        }
     }
 }
 
@@ -547,6 +646,7 @@ while ($true) {
         Invoke-SpoolEvents
         Update-Pending
         Update-Injection
+        Update-Connections
     } catch {
         Write-Log 'listener' "出错：$($_.Exception.Message)"
         if (-not (Test-SlackSocketOpen) -or $_.Exception.Message -match '重连|关闭') {
